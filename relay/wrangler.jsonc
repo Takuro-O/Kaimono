@@ -1,0 +1,8 @@
+{
+  "name": "kaimono-relay",
+  "main": "index.js",
+  "compatibility_date": "2026-12-01",
+  "vars": { "ALLOWED_ORIGINS": "https://takuro-o.github.io" },
+  "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
+}

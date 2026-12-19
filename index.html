@@ -439,12 +439,16 @@ function confirmSheet({title,msg,label,danger=true,onOk}){
 }
 
 /* ===== リアルタイム同期（登録不要）=====
-   中継: ntfy.sh（公開の pub/sub）。内容は部屋コードから作った鍵で AES-GCM 暗号化してから送るので、
+   中継: 自前の Cloudflare Worker（relay/ フォルダ）。WebSocket でつなぐ。
+   （以前使っていた ntfy.sh は、2026-12 から他サイトのページからの送信を禁止したため使えない）
+   内容は部屋コードから作った鍵で AES-GCM 暗号化してから送るので、
    中継サーバーには読めない暗号文だけが流れる。部屋コードを知っている人だけが読み書きできる。
+   中継は暗号文に連番をつけて30日ぶん保存する。端末は「最後に受け取った連番(SY.seq)」を送って、抜けた分だけ受け取る。
    商品ごとに更新時刻 t を持ち、新しい方を採用する（削除は del:true の墓標）。 */
+const RELAY='wss://kaimono-relay.takstore.workers.dev';
 const SK='kaimono2_sync';
 let SY=(()=>{try{return JSON.parse(localStorage.getItem(SK))||{}}catch{return{}}})();
-SY.relay=SY.relay||'https://ntfy.sh';
+delete SY.relay;
 SY.dev=SY.dev||Math.random().toString(36).slice(2,10);
 const saveSY=()=>{try{localStorage.setItem(SK,JSON.stringify(SY))}catch{}};
 const enc=new TextEncoder(),dec=new TextDecoder();
@@ -453,7 +457,12 @@ const unb64=s=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
 const hex=u=>[...u].map(x=>x.toString(16).padStart(2,'0')).join('');
 const sha=async s=>new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(s)));
 
-let es=null,aesKey=null,topic='',seen={},dirty=new Set(),pushT=null,replayT=null,retryT=null,retry=0,syncStatus='off',pushing=false;
+let sock=null,aesKey=null,topic='',seen={},pushT=null,retryT=null,hbT=null,retry=0,syncStatus='off',pushing=false,lastRx=0,chain=Promise.resolve();
+/* まだ送れていない商品は端末に覚えておく（アプリを閉じても、次につながったときに送る） */
+const DK='kaimono2_dirty';
+const dirty=new Set((()=>{try{const a=JSON.parse(localStorage.getItem(DK));return Array.isArray(a)?a:[]}catch{return[]}})());
+const saveDirty=()=>{try{localStorage.setItem(DK,JSON.stringify([...dirty]))}catch{}};
+const pending=new Map();
 let diag={recv:0,err:''},helloSeen=new Set(),lastRespond=0,hiddenAt=0;
 
 function setStatus(s){syncStatus=s;const d=$('#syncDot');if(d)d.className='dot '+(s==='on'?'on':s==='connecting'?'connecting':'')}
@@ -493,22 +502,30 @@ function mergeRemote(list){
 }
 
 function markDirty(id){
-  dirty.add(id);
   if(!SY.room) return;
+  dirty.add(id);saveDirty();
   clearTimeout(pushT);pushT=setTimeout(flush,300);
 }
 function pushDiff(){
   S.items.forEach(i=>{if(i.t>(seen[i.id]||0))dirty.add(i.id)});
   flush();
 }
+/* 1件送って、中継から「受け取った(ack)」が返るまで待つ。返らなければ失敗として後で送り直す */
 async function post(obj){
   try{
-    const body=await sealMsg({from:SY.dev,...obj});
-    const res=await fetch(`${SY.relay}/${topic}`,{method:'POST',body});
-    if(res.ok){diag.err='';return true}
-    diag.err='HTTP '+res.status;return false;
+    if(!sock||sock.readyState!==1){diag.err='つながりません';return false}
+    const data=await sealMsg({from:SY.dev,...obj});
+    const id=uid();
+    const r=await new Promise(res=>{
+      const to=setTimeout(()=>{pending.delete(id);res(false)},8000);
+      pending.set(id,v=>{clearTimeout(to);pending.delete(id);res(v)});
+      try{sock.send(JSON.stringify({t:'pub',id,data}))}catch{clearTimeout(to);pending.delete(id);res(false)}
+    });
+    if(r===true){diag.err='';return true}
+    diag.err=r==='rate'?'短い間に送りすぎました。少し待ちます':'中継に届きませんでした';return false;
   }catch{diag.err='つながりません';return false}
 }
+const failPending=()=>{[...pending.values()].forEach(f=>f(false))};
 async function flush(){
   if(pushing||!hasSync()||syncStatus!=='on'||!dirty.size) return;
   pushing=true;let failed=false;
@@ -530,10 +547,10 @@ async function flush(){
     retry=0;
   }catch{
     failed=true;retry++;clearTimeout(pushT);pushT=setTimeout(flush,Math.min(20000,1500*2**Math.min(retry-1,4)));
-  }finally{pushing=false}
+  }finally{pushing=false;saveDirty()}
   if(!failed&&dirty.size){clearTimeout(pushT);pushT=setTimeout(flush,300)}
 }
-/* 全部送り直す。ntfy.sh は履歴を約12時間しか持たないので、後から参加した端末には
+/* 全部送り直す。中継の履歴は30日・3000件までなので、後から参加した端末には
    「こんにちは(hello)」を送ってもらい、受け取った側が持っている全商品を送り直す */
 function pushAll(){
   const lim=Date.now()-7*864e5;
@@ -545,33 +562,63 @@ function maybeHello(){
   if(SY.needHello||Date.now()-(+SY.hello||0)>6*36e5){SY.hello=Date.now();SY.needHello=false;saveSY();sendHello()}
 }
 
+/* 中継から届いた暗号文を1件処理する */
+async function handleData(data){
+  try{
+    const p=await openMsg(data);
+    diag.recv=Date.now();
+    if(Array.isArray(p.items)) mergeRemote(p.items);
+    if(p.hello&&p.from&&p.from!==SY.dev){
+      const hid=p.from+':'+p.ts; if(helloSeen.has(hid)) return; helloSeen.add(hid);
+      /* 履歴に残っている古い hello には反応しない（新しいものだけ） */
+      if(Math.abs(Date.now()-(+p.ts||0))<90000&&Date.now()-lastRespond>8000){lastRespond=Date.now();setTimeout(pushAll,200+Math.random()*1300)}
+    }
+  }catch{}
+}
+async function onRelay(m,s){
+  if(s!==sock) return;
+  if(m.t==='m'){
+    await handleData(m.data);
+    if(m.seq>(+SY.seq||0)){SY.seq=m.seq;if(syncStatus==='on')saveSY()}
+  }else if(m.t==='ready'){
+    /* ここまでで抜けていた分は受け取り済み。ここから送れるようになる */
+    SY.seq=m.seq;saveSY();retry=0;diag.err='';setStatus('on');
+    if(m.full) pushDiff(); else flush();   // 最初から受け取ったときだけ、相手が持っていない分を全部送る
+    maybeHello();
+  }else if(m.t==='ack'){pending.get(m.id)?.(true)}
+  else if(m.t==='nack'){pending.get(m.id)?.(m.reason==='rate'?'rate':false)}
+}
+/* 20秒ごとに ping。60秒なにも返ってこなければ、見かけは「接続中」でも切れているので、つなぎ直す */
+function heartbeat(){
+  if(!sock||sock.readyState!==1) return;
+  if(Date.now()-lastRx>60000){connect();return}
+  try{sock.send('ping')}catch{connect()}
+}
 function connect(){
-  clearTimeout(retryT);
-  if(es){es.onopen=es.onmessage=es.onerror=null;es.close()}
+  clearTimeout(retryT);clearInterval(hbT);
+  if(sock){sock.onopen=sock.onmessage=sock.onerror=sock.onclose=null;try{sock.close()}catch{}sock=null;failPending()}
   if(!hasSync()){setStatus('off');return}
-  setStatus('connecting');seen={};
-  es=new EventSource(`${SY.relay}/${topic}/sse?since=all`);
-  es.onopen=()=>{
-    retry=0;setStatus('on');
-    clearTimeout(replayT);replayT=setTimeout(()=>{pushDiff();maybeHello()},1800); // 履歴の再生が終わってから、相手が持っていない分だけ送る
+  setStatus('connecting');
+  let s;
+  const later=()=>{retryT=setTimeout(connect,Math.min(30000,1000*2**Math.min(retry++,5)))};
+  try{s=new WebSocket(`${RELAY}/ws/${topic}`)}catch{diag.err='つながりません';later();return}
+  sock=s;
+  s.onopen=()=>{
+    lastRx=Date.now();
+    s.send(JSON.stringify({t:'sync',since:+SY.seq||0}));
+    hbT=setInterval(heartbeat,20000);
   };
-  es.onmessage=async e=>{
-    try{
-      const m=JSON.parse(e.data);
-      if(m.event&&m.event!=='message') return;
-      const p=await openMsg(m.message);
-      diag.recv=Date.now();
-      if(Array.isArray(p.items)) mergeRemote(p.items);
-      if(p.hello&&p.from&&p.from!==SY.dev){
-        const hid=m.id||String(p.ts); if(helloSeen.has(hid)) return; helloSeen.add(hid);
-        /* 履歴に残っている古い hello には反応しない（新しいものだけ） */
-        if(Math.abs(Date.now()-(+p.ts||0))<90000&&Date.now()-lastRespond>8000){lastRespond=Date.now();setTimeout(pushAll,200+Math.random()*1300)}
-      }
-    }catch{}
+  s.onmessage=e=>{
+    lastRx=Date.now();
+    if(e.data==='pong') return;
+    let m;try{m=JSON.parse(e.data)}catch{return}
+    chain=chain.then(()=>onRelay(m,s)).catch(()=>{});   // 届いた順に1件ずつ処理する
   };
-  es.onerror=()=>{
-    setStatus('connecting');
-    if(es.readyState===2){retryT=setTimeout(connect,Math.min(30000,2000*2**Math.min(retry++,4)))}
+  s.onclose=()=>{
+    if(s!==sock) return;
+    clearInterval(hbT);failPending();setStatus('connecting');
+    if(!diag.err) diag.err='つながりません';
+    later();
   };
 }
 async function syncStart(){
@@ -582,15 +629,16 @@ async function syncStart(){
   connect();
 }
 function syncStop(){
-  clearTimeout(pushT);clearTimeout(replayT);clearTimeout(retryT);
-  if(es){es.onopen=es.onmessage=es.onerror=null;es.close();es=null}
-  SY.room='';aesKey=null;topic='';saveSY();setStatus('off');
+  clearTimeout(pushT);clearTimeout(retryT);clearInterval(hbT);
+  if(sock){sock.onopen=sock.onmessage=sock.onerror=sock.onclose=null;try{sock.close()}catch{}sock=null;failPending()}
+  SY.room='';SY.seq=0;seen={};aesKey=null;topic='';saveSY();setStatus('off');
 }
 document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='hidden'){hiddenAt=Date.now();return}
-  /* スマホは裏に回ると通信が止まるのに、画面側は「接続中」のままになることがある。少し離れていたら必ずつなぎ直す */
-  const away=hiddenAt&&Date.now()-hiddenAt>3000; hiddenAt=0;
-  if(hasSync()&&(!es||es.readyState!==1||away)) connect();
+  /* スマホは裏に回ると通信が止まるのに、画面側は「接続中」のままになることがある。少し離れていたら必ずつなぎ直す
+     （つなぎ直しは「最後に受け取った連番」から再開するので軽い） */
+  const away=hiddenAt&&Date.now()-hiddenAt>15000; hiddenAt=0;
+  if(hasSync()&&(!sock||sock.readyState!==1||away)) connect();
 });
 window.addEventListener('online',()=>{if(hasSync()) connect()});
 
@@ -642,7 +690,7 @@ function openShare(){
       copy(listText()).then(()=>{toast('コピーした');closeAll()});
     }else if(a==='start'){
       if(!window.crypto?.subtle){toast('この開き方では共有できません');return}
-      SY.room=newRoom();saveSY();
+      SY.room=newRoom();SY.seq=0;saveSY();seen={};
       await syncStart();haptic();openShare();
     }else if(a==='join'){
       const m=($('#joinInput').value||'').match(/[0-9a-f]{32}/);
@@ -664,8 +712,8 @@ function openShare(){
   openOv('#ovShare');
 }
 async function doJoin(code){
-  SY.room=code;SY.needHello=true;saveSY();seen={};
-  S.items.forEach(i=>dirty.add(i.id));
+  SY.room=code;SY.needHello=true;SY.seq=0;saveSY();seen={};
+  S.items.forEach(i=>dirty.add(i.id));saveDirty();
   await syncStart();toast('参加した');render();
 }
 function askJoin(code,direct){
