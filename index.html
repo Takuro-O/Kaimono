@@ -124,7 +124,9 @@ main{flex:1;padding:12px 0 calc(24px + env(safe-area-inset-bottom))}
 @keyframes pulse{50%{opacity:.3}}
 #btnAwake{opacity:.3;transition:opacity var(--transition)}
 #btnAwake.on{opacity:1;background:#fef9c3}
-.joincard{margin:12px 0;padding:14px;border-radius:var(--radius);background:var(--c-card,#fff);border:1.5px solid var(--c-primary)}
+.ibtn{position:relative}
+.pend{position:absolute;top:5px;right:3px;width:11px;height:11px;border-radius:50%;background:var(--c-danger);border:2px solid #fff;pointer-events:none}
+.joincard{margin:12px 0;padding:14px;border-radius:var(--radius-m);background:var(--c-card,#fff);border:1.5px solid var(--c-primary)}
 .joincard b{font-size:15px}.joincard p{font-size:13px;color:var(--c-sub);margin:4px 0 10px}
 .pasterow{display:flex;gap:8px;margin-top:10px}
 .pasterow input{flex:1;min-width:0;height:44px;padding:0 12px;border:1.5px solid var(--c-border);border-radius:var(--radius-s);outline:none}
@@ -144,7 +146,7 @@ main{flex:1;padding:12px 0 calc(24px + env(safe-area-inset-bottom))}
       <h1>🛒 買い物リスト</h1>
       <div class="hbtns">
         <button class="ibtn tappable" id="btnAwake" aria-label="画面をつけたままにする" style="display:none">☀️</button>
-        <button class="ibtn tappable" id="btnShare" aria-label="共有"><span id="syncDot" class="dot"></span>📤</button>
+        <button class="ibtn tappable" id="btnShare" aria-label="共有"><span id="syncDot" class="dot"></span>📤<span id="pendBadge" class="pend" hidden></span></button>
         <button class="ibtn tappable" id="btnMenu" aria-label="メニュー">⋯</button>
       </div>
     </div>
@@ -461,11 +463,18 @@ let sock=null,aesKey=null,topic='',seen={},pushT=null,retryT=null,hbT=null,retry
 /* まだ送れていない商品は端末に覚えておく（アプリを閉じても、次につながったときに送る） */
 const DK='kaimono2_dirty';
 const dirty=new Set((()=>{try{const a=JSON.parse(localStorage.getItem(DK));return Array.isArray(a)?a:[]}catch{return[]}})());
-const saveDirty=()=>{try{localStorage.setItem(DK,JSON.stringify([...dirty]))}catch{}};
+const saveDirty=()=>{try{localStorage.setItem(DK,JSON.stringify([...dirty]))}catch{}updatePend()};
+/* まだ相手に送れていない変更の数。つながっていない／送信に失敗しているときだけ数える（送信の最中の一瞬は数えない） */
+const pendingN=()=>(syncStatus!=='on'||diag.err)&&hasSync()?[...dirty].filter(id=>S.items.some(i=>i.id===id)).length:0;
+function updatePend(){
+  const b=$('#pendBadge'),s=$('#btnShare'); if(!b) return;
+  const p=pendingN()>0; b.hidden=!p;
+  if(s) s.setAttribute('aria-label',p?'共有（未送信の変更あり）':'共有');
+}
 const pending=new Map();
 let diag={recv:0,err:''},helloSeen=new Set(),lastRespond=0,hiddenAt=0;
 
-function setStatus(s){syncStatus=s;const d=$('#syncDot');if(d)d.className='dot '+(s==='on'?'on':s==='connecting'?'connecting':'')}
+function setStatus(s){syncStatus=s;const d=$('#syncDot');if(d)d.className='dot '+(s==='on'?'on':s==='connecting'?'connecting':'');updatePend()}
 const hasSync=()=>!!(SY.room&&aesKey);
 const newRoom=()=>hex(crypto.getRandomValues(new Uint8Array(16)));
 const inviteUrl=()=>location.href.split('#')[0]+'#r='+SY.room;
@@ -658,15 +667,19 @@ function diagText(){
   const hm=t=>{const d=new Date(t);return d.getHours()+':'+String(d.getMinutes()).padStart(2,'0')};
   const a=[diag.recv?`最後に受信 ${hm(diag.recv)}`:'まだ受信していません'];
   if(diag.err) a.push(`送信できません（${diag.err}）`);
+  const n=pendingN(); if(n) a.push(`未送信 ${n}件（つながると自動で送ります）`);
   return a.join('　');
 }
+const statHtml=()=>`<span class="dot ${syncStatus==='on'?'on':syncStatus==='connecting'?'connecting':''}"></span>${{on:'共有中',connecting:'接続中…',off:'共有していません'}[syncStatus]||''}`;
+/* 共有シートを開いている間は、状態を1秒ごとに書き換える（開いた時点の表示のまま古くならないように） */
+let shareT=null;
+function refreshShare(){const a=$('#shStat'),b=$('#shDiag');if(a)a.innerHTML=statHtml();if(b)b.textContent=diagText()}
 function openShare(){
   const on=!!SY.room;
-  const st={on:'共有中',connecting:'接続中…',off:'共有していません'}[on?syncStatus:'off'];
   $('#sheetShare').innerHTML=`<div class="grab"></div>
     <h2>共有</h2>
-    ${on?`<div class="stat"><span class="dot ${syncStatus==='on'?'on':syncStatus==='connecting'?'connecting':''}"></span>${st}</div>
-      <p class="note" style="margin:-6px 0 12px">${diagText()}</p>
+    ${on?`<div class="stat" id="shStat">${statHtml()}</div>
+      <p class="note" id="shDiag" style="margin:-6px 0 12px">${diagText()}</p>
       <p class="desc">招待リンクを開いた人と、リストがいつも同じになります。</p>
       <button class="btn p tappable" data-s="invite">📤 招待リンクを送る</button>
       <button class="btn s tappable" data-s="copylink">🔗 リンクをコピー</button>
@@ -709,6 +722,8 @@ function openShare(){
       confirmSheet({title:'共有をやめますか？',msg:'この端末のリストは残ります。',label:'やめる',onOk:()=>{syncStop();toast('共有をやめた')}});
     }
   };
+  clearInterval(shareT);
+  if(on) shareT=setInterval(()=>{if(!$('#ovShare').classList.contains('show')){clearInterval(shareT);return}refreshShare()},1000);
   openOv('#ovShare');
 }
 async function doJoin(code){
